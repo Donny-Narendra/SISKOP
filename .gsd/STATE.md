@@ -1,15 +1,13 @@
 ## Current Position
 - **Phase**: 125 — Quick-Add Barang Cepat (`QuickAddProductModal`) di `/admin/kasir`, Atomic Delta Sync `products`, & Verifikasi `Perlu Cek Modal` di `/admin/produk`
-- **Task**: Planning complete (`3` plans across `3` waves: `125-1`..`125-3`)
-- **Status**: Ready for execution (`/execute 125`)
+- **Task**: All `3/3` plans executed & verified (`125-1`..`125-3` complete)
+- **Status**: ✅ Complete & Verified (`8/8` must-haves PASS — `.gsd/phases/125/VERIFICATION.md`; 0 migrasi D1 baru; `--remote` migrations `0014`–`0020` awaiting explicit user approval)
 
 ## Last Session Summary
-Phase 125 direncanakan berdasarkan audit *Search-First* kode aktual (`QuickAddProductModal.tsx`, `ProductSearchInput.tsx`, `src/pages/pos/index.tsx`, dan `ManajemenProduk.tsx` sudah ada sebagian besar):
-- **Gap utama yang ditemukan**:
-  1. `functions/api/products/index.ts` masih memanggil `writeAuditLog` pada single `POST` dan belum menyertakan `bumpSyncVersionStmt(env.DB, 'products')` di dalam `env.DB.batch([...])`.
-  2. `409 Conflict` duplicate SKU belum mengembalikan `existing_product`, dan `GET /api/products` baru mengenal `missing_buy_price=1` (belum ada alias `need_cost_check=1`).
-  3. `QuickAddProductModal.tsx` belum memiliki listener `Escape`, dropdown opsional `Kategori`, atribut Opsi B `data-origin-static="true"`, dan ekstraksi `quickCreateProduct` ke `src/services/productService.ts`.
-  4. `src/components/pos/QuickAddProductModal.test.tsx` belum tersedia.
+Phase 125 selesai penuh across `3` plans (`3` waves):
+- **Wave 1 (`125-1`, commits `27283be1`, `a7b04637`)**: Single `POST /api/products` menggunakan 1 `env.DB.batch([...])` atomik (`INSERT products` + `bumpSyncVersionStmt(env.DB, 'products')` + opsional `buildCriticalStockDeltaUpdate`), **0** `audit_logs`, **0** `stock_movements`, `409 Conflict` mengembalikan `existing_product`, dan alias `GET /api/products?need_cost_check=1`.
+- **Wave 2 (`125-2`, commits `0f267b19`, `66aea897`, `847a4d70`)**: Ekstraksi `quickCreateProduct` ke `src/services/productService.ts` dengan patching `IndexedDB` satu kali via `patchCachedProductRows` (0 full reload); pemolesan `QuickAddProductModal.tsx` (`Esc`, dropdown opsional `Kategori`, Opsi B `data-origin-static="true"`, banner reuse `409` inline, 0 `window.alert`/`window.confirm`).
+- **Wave 3 (`125-3`, commit `d343f48f` + fix test `productsMutationHooks.test.ts`)**: Audit `Perlu Cek Modal` di `ManajemenProduk.tsx`, unit test `QuickAddProductModal.test.tsx` (619 baris) & `functions/api/products/index.test.ts`, pembaruan asersi lama Phase 120 (`sync_version: 7 -> 8`), serta seluruh 5 gerbang kualitas lulus (`tsc`, `tsc -p functions`, `vitest`, `npm run build`, `validate-all.ps1`).
 
 Phase 124 sebelumnya selesai penuh (`10/10` must-haves PASS — `.gsd/phases/124/VERIFICATION.md`; 0 migrasi D1 baru; `--remote` migrations `0014`–`0020` awaiting explicit user approval).
 

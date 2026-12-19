@@ -466,7 +466,7 @@ describe('Phase 120 structural-vs-routine products sync_versions hooks & delta p
   });
 
   describe('POST /api/products (single-create, bulk Excel import, bulk_set_stock, delete_all)', () => {
-    it('single-create emits 0 sync_versions bumps, 0 audit_logs writes, and returns { product, sync_version } with ISO updated_at', async () => {
+    it('single-create atomically bumps products sync_version once, emits 0 audit_logs writes, and returns { product, sync_version } with ISO updated_at', async () => {
       const db = makeMockDb({ initialProductsSyncVersion: 7 });
       const res = await productsPost(
         makeContext('https://example.com/api/products', 'POST', db, {
@@ -488,9 +488,10 @@ describe('Phase 120 structural-vs-routine products sync_versions hooks & delta p
       expect(body.product.stock).toBe(20);
       expect(body.product.updated_at).toMatch(ISO_TIMESTAMP_REGEX);
       expect(typeof body.sync_version).toBe('number');
-      expect(body.sync_version).toBe(7);
+      expect(body.sync_version).toBe(8);
 
-      expect(db.getSyncBumps()).toHaveLength(0);
+      expect(db.getSyncBumps()).toHaveLength(1);
+      expect(db.getSyncBumps()[0]?.bindings).toEqual(['products']);
       expect(db.getAuditLogWrites()).toHaveLength(0);
     });
 
