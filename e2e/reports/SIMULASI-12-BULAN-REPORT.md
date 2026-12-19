@@ -1,6 +1,6 @@
 # Laporan Simulasi Audit UI 12 Bulan — Diperluas 19 Persona & 7 Jalur Cicilan (2026)
 
-- **Tanggal Eksekusi**: 2026-12-19T08:14:22.473Z
+- **Tanggal Eksekusi**: 2026-12-19T08:38:28.771Z
 - **Target**: `http://127.0.0.1:8788` (`siskop-db --local`, 100% lokal)
 - **Cakupan**: 19 persona (`P01`–`P19`), 2 Supplier (`S1`/`S2`), `SKU-UJI-C`, 7 jalur pembayaran cicilan, Kliring Defisit `P18`, Split POS 3 Metode, Parkir Nota & Z-Report
 - **Dialog `window.alert` / `window.confirm`**: 0 (Target: 0)
